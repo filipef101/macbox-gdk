@@ -464,6 +464,18 @@ pub fn install(
 
     let mut installed = Vec::new();
 
+    for p in &cfg.code_patches {
+        let name = if p.name.is_empty() { "code_patch" } else { p.name.as_str() };
+        if p.stock.len() == p.replacement.len()
+            && (p.rva as usize) + p.stock.len() <= image_size
+            && gdk_loader::patch_code(image_base as u64, p.rva, &p.stock, &p.replacement)
+        {
+            installed.push(format!("{name}@{:#x}", p.rva));
+        } else {
+            tracing::warn!(name, rva = format_args!("{:#x}", p.rva), "title-hooks: code patch not applied (bytes differ)");
+        }
+    }
+
     // Patch UI memory pool size whenever output_res differs from stock console size
     // (Series S stock = 1920x1080, Series X stock = 3840x2160) so the title's
     // UI pool slack assertion never trips on custom output sizes.

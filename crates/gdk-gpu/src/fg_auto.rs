@@ -370,6 +370,8 @@ pub(crate) struct Detector {
     snapped: bool,
     /// The scene depth texture last written (locked depth shape).
     depth_tex: Option<Target>,
+    /// The scene depth was written in the frame in progress: a snapshot never takes a previous frame's.
+    depth_fresh: bool,
     /// The presented textures (handles, newest last) and their shape.
     present_handles: VecDeque<u64>,
     present_shape: Option<(u32, u32, u64)>,
@@ -498,6 +500,7 @@ impl Detector {
             .filter(|d| d.plain && (d.w, d.h, d.fmt) == (key.dw, key.dh, key.dfmt))
         {
             self.depth_tex = Some(d);
+            self.depth_fresh = true;
         }
         let motion = *pass
             .colors
@@ -506,6 +509,9 @@ impl Detector {
         self.vel_count += 1;
         let expected = self.vel_hist.iter().copied().min().unwrap_or(1).max(1);
         if self.snapped || self.vel_count < expected {
+            return None;
+        }
+        if !self.depth_fresh {
             return None;
         }
         let depth = self.depth_tex?;
@@ -638,6 +644,7 @@ impl Detector {
             }
             self.vel_count = 0;
             self.snapped = false;
+            self.depth_fresh = false;
         }
         // Textures of the presented shape that are not presented ones are
         // never presented: their first pass is the frame's.
@@ -816,6 +823,7 @@ impl Detector {
         self.vel_count = 0;
         self.snapped = false;
         self.depth_tex = None;
+        self.depth_fresh = false;
     }
 
     /// The report over the frames since the last one.

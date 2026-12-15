@@ -482,6 +482,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And the minimum gathers of one program (`conservative_hiz`).
+    let key = if options.min_gather_samples {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"min gather samples");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`MACBOX_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -830,6 +839,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         lds_order: crate::mac_switches::lds_order(),
         halves_exchange: crate::mac_switches::exchange(),
         uav_size_level0: crate::mac_switches::uav_size_level0(),
+        min_gather_samples: false,
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
@@ -881,6 +891,21 @@ fn paired_first(options: gdk_shader::emit::Options) -> bool {
         && *ON.get_or_init(|| crate::switch::on("MACBOX_PAIRED_FIRST"))
 }
 
+/// Local fix (ported from nnmrts/macbox-gdk 40b98d9), game-specific
+/// (`MACBOX_CONSERVATIVE_HIZ`, on unless `0`): the program that builds the
+/// first level of the occlusion depth pyramid takes 3x3 point taps per
+/// texel, which covers a texel's footprint only when the depth is exactly 3x
+/// the pyramid. At 1280x720 into 512x256 a texel misses pixels and can hold
+/// a nearer depth, so objects behind thin gaps (tree leaves) are culled on
+/// some frames and not others. Each tap read as the minimum of the 2x2
+/// texels around it makes the pyramid conservative.
+fn conservative_hiz(container: &[u8]) -> bool {
+    const BUILD: &str = "2dc60219";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_CONSERVATIVE_HIZ").is_none_or(|v| v != "0"))
+        && blake3::hash(container).to_hex().starts_with(BUILD)
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -898,6 +923,10 @@ pub(crate) fn host_shader_with(
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // Selective host FP16 allowlist/denylist (`MACBOX_F16_HOST` / `MACBOX_F16_HOST_DENY`).
     options.f16_host = crate::mac_switches::f16_host_for(container);
+    options.min_gather_samples = conservative_hiz(container);
+    if options.min_gather_samples {
+        tracing::info!("depth pyramid build: taps read as minimum gathers");
+    }
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);

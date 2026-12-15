@@ -541,6 +541,7 @@ static int fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLText
     // The first encoder of the present command buffer, after its wait on
     // `queue_order_event`: no cross-command-buffer `fence` wait.
     id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    if (fg_cal_wait) [c waitForFence:fence];
     [c setComputePipelineState:fg_cal_pso];
     [c setTexture:cur atIndex:0];
     [c setTexture:prev atIndex:1];

@@ -2444,9 +2444,11 @@ static NTSTATUS make_layer(void *p)
     return 0;
 }
 
-// The present pass: a full-screen triangle that samples the plane at the
-// nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with MACBOX_METAL_FPS_OVERLAY=0).
+// The present pass: a full-screen triangle that samples the plane for each
+// drawable pixel, with Catmull-Rom where the drawable is larger than the
+// plane and bilinear filtering elsewhere (MACBOX_PRESENT_FILTER=linear:
+// bilinear everywhere), plus an optional live FPS HUD pill (disable with
+// MACBOX_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
 struct fps_hud_uniform {
     float rect[4];
@@ -2466,7 +2468,37 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
+    "// Catmull-Rom from nine bilinear taps: on each axis the two middle\n"
+    "// texels share one tap placed by their weights.\n"
+    "static float3 catmull_rom(texture2d<float> plane, sampler s, float2 uv) {\n"
+    "    float2 size = float2(plane.get_width(), plane.get_height());\n"
+    "    float2 p1 = floor(uv * size - 0.5) + 0.5;\n"
+    "    float2 f = uv * size - p1;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 t0 = (p1 - 1.0) / size;\n"
+    "    float2 t12 = (p1 + w2 / w12) / size;\n"
+    "    float2 t3 = (p1 + 2.0) / size;\n"
+    "    float rows[3] = { t0.y, t12.y, t3.y };\n"
+    "    float row_weights[3] = { w0.y, w12.y, w3.y };\n"
+    "    float3 c = 0;\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "        c += (plane.sample(s, float2(t0.x, rows[i])).rgb * w0.x\n"
+    "            + plane.sample(s, float2(t12.x, rows[i])).rgb * w12.x\n"
+    "            + plane.sample(s, float2(t3.x, rows[i])).rgb * w3.x) * row_weights[i];\n"
+    "    }\n"
+    "    return saturate(c);\n"
+    "}\n"
     "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    float texels_per_pixel = abs(dfdx(v.uv.x)) * plane.get_width();\n"
+    "    if (texels_per_pixel < 1.0) return float4(catmull_rom(plane, s, v.uv), 1);\n"
+    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 present_fragment_linear(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
     "}\n"
@@ -2691,13 +2723,43 @@ static uint8_t hud_char_code(char ch)
     }
 }
 
-// Sample host CPU %, process RAM MiB, system memory used % (of wire_limit),
+// Sample host CPU %, process RAM MiB, system memory used % (of hw.memsize),
 // and Apple Silicon GPU % off the present thread at a 500 ms cadence so
 // fill_fps_hud() only performs relaxed atomic loads and adds zero jitter.
 static _Atomic int hud_cpu_pct = -1;
 static _Atomic int hud_gpu_pct = -1;
 static _Atomic int hud_ram_mb = -1;
 static _Atomic int hud_sys_pct = -1;
+static _Atomic int hud_sys_level = 0;
+
+static u64 hud_clamp_u64(u64 v, u64 lo, u64 hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int hud_sys_severity(u64 sys_used, u64 total_ram, u64 wired_bytes, u64 wire_limit, int vm_pressure)
+{
+    int lvl = 0;
+    if (vm_pressure >= 4) lvl = 2;
+    else if (vm_pressure >= 2) lvl = 1;
+
+    const u64 gib = 1073741824ull;
+    if (total_ram > 0) {
+        u64 ram_free  = (total_ram > sys_used) ? (total_ram - sys_used) : 0;
+        u64 ram_amber = hud_clamp_u64((total_ram * 15ull) / 100ull, 3ull * gib, 8ull * gib);
+        u64 ram_red   = hud_clamp_u64((total_ram * 5ull)  / 100ull, (3ull * gib) / 2ull, (7ull * gib) / 2ull);
+        if (ram_free <= ram_red) lvl = 2;
+        else if (ram_free <= ram_amber && lvl < 1) lvl = 1;
+    }
+    if (wire_limit > 0 && (total_ram == 0 || wire_limit < total_ram)) {
+        u64 wire_free  = (wire_limit > wired_bytes) ? (wire_limit - wired_bytes) : 0;
+        u64 wire_amber = hud_clamp_u64((wire_limit * 12ull) / 100ull, 2ull * gib, 6ull * gib);
+        u64 wire_red   = hud_clamp_u64((wire_limit * 5ull)  / 100ull, 1ull * gib, (5ull * gib) / 2ull);
+        if (wire_free <= wire_red) lvl = 2;
+        else if (wire_free <= wire_amber && lvl < 1) lvl = 1;
+    }
+    return lvl;
+}
 // The system's thermal pressure level, as `powermetrics` shows it: 0 nominal,
 // 1 moderate, 2 heavy, 3 trapping, 4 sleeping. From heavy on macOS lowers the
 // GPU clock. NSProcessInfo.thermalState is coarser: it stays "fair" at heavy.
@@ -2768,10 +2830,7 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
             lim_checked = 1;
             u64 lim_bytes = 0;
             size_t sz = sizeof(lim_bytes);
-            if (sysctlbyname("vm.global_user_wire_limit", &lim_bytes, &sz, NULL, 0) != 0 || lim_bytes == 0) {
-                sz = sizeof(lim_bytes);
-                if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
-            }
+            if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
             cached_lim_bytes = lim_bytes;
             vm_size_t hpg = 0;
             if (host_page_size(host_port, &hpg) == KERN_SUCCESS && hpg > 0) {
@@ -2788,12 +2847,21 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
             if (host_statistics64(host_port, HOST_VM_INFO64, (host_info64_t)&vm64, &vm64_cnt) == KERN_SUCCESS) {
                 u64 app_pages = (vm64.internal_page_count > vm64.purgeable_count)
                     ? (u64)(vm64.internal_page_count - vm64.purgeable_count) : 0;
+                u64 wired_bytes = (u64)vm64.wire_count * cached_page_bytes;
                 u64 sys_used = (app_pages + (u64)vm64.wire_count + (u64)vm64.compressor_page_count)
                     * cached_page_bytes;
                 int pct = (int)(100.0 * (double)sys_used / (double)cached_lim_bytes + 0.5);
                 if (pct < 0) pct = 0;
-                if (pct > 999) pct = 999;
+                if (pct > 100) pct = 100;
+                u64 wire_limit = 0;
+                size_t wsz = sizeof(wire_limit);
+                if (sysctlbyname("vm.global_user_wire_limit", &wire_limit, &wsz, NULL, 0) != 0) wire_limit = 0;
+                int vm_pressure = 0;
+                size_t psz = sizeof(vm_pressure);
+                if (sysctlbyname("kern.memorystatus_vm_pressure_level", &vm_pressure, &psz, NULL, 0) != 0) vm_pressure = 0;
+                int lvl = hud_sys_severity(sys_used, cached_lim_bytes, wired_bytes, wire_limit, vm_pressure);
                 atomic_store_explicit(&hud_sys_pct, pct, memory_order_relaxed);
+                atomic_store_explicit(&hud_sys_level, lvl, memory_order_relaxed);
             }
         }
 
@@ -2911,6 +2979,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int gpu = atomic_load_explicit(&hud_gpu_pct, memory_order_relaxed);
     int ram_mb = atomic_load_explicit(&hud_ram_mb, memory_order_relaxed);
     int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
+    int sys_level = atomic_load_explicit(&hud_sys_level, memory_order_relaxed);
     int thermal = atomic_load_explicit(&hud_thermal, memory_order_relaxed);
 
     char row0[52], row1[64];
@@ -2976,9 +3045,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         size_t base_len = strlen(row1);
         sys_start = (uint32_t)(base_len + 3u);
         snprintf(row1 + base_len, sizeof(row1) - base_len, " | SYS %3d%%", sys_pct);
-        if (sys_pct >= 95) {
+        if (sys_level >= 2) {
             sys_r = 1.00f; sys_g = 0.38f; sys_b = 0.35f;
-        } else if (sys_pct >= 85) {
+        } else if (sys_level >= 1) {
             sys_r = 1.00f; sys_g = 0.82f; sys_b = 0.25f;
         }
     }
@@ -3055,7 +3124,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
-    d.fragmentFunction = [library newFunctionWithName:@"present_fragment"];
+    const char *filter = getenv("MACBOX_PRESENT_FILTER");
+    NSString *present = (filter && strcmp(filter, "linear") == 0) ? @"present_fragment_linear" : @"present_fragment";
+    d.fragmentFunction = [library newFunctionWithName:present];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
@@ -3083,6 +3154,148 @@ static int mfx_fg_ok;
 static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
+
+// Local: MACBOX_FG_AUTO_DRAWABLE=1 (see present()).
+static int fg_cal_wait;
+static int fg_drawable_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("MACBOX_FG_AUTO_DRAWABLE"); on = v && v[0] == '1'; }
+    return on;
+}
+
+// Box-filtered downscale of `src` into `dst` (four bilinear taps per texel).
+static void fg_downscale(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst)
+{
+    static id<MTLComputePipelineState> pso;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        NSString *source =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+            @"kernel void fg_down(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],\n"
+            @"    uint2 p [[thread_position_in_grid]]) {\n"
+            @"    uint2 sz = uint2(dst.get_width(), dst.get_height());\n"
+            @"    if (any(p >= sz)) return;\n"
+            @"    float2 inv = 1.0f / float2(sz);\n"
+            @"    float2 uv = (float2(p) + 0.5f) * inv;\n"
+            @"    float2 o = 0.25f * inv;\n"
+            @"    float4 c = src.sample(lin, uv + float2(-o.x, -o.y)) + src.sample(lin, uv + float2(o.x, -o.y))\n"
+            @"             + src.sample(lin, uv + float2(-o.x, o.y)) + src.sample(lin, uv + float2(o.x, o.y));\n"
+            @"    dst.write(c * 0.25f, p);\n"
+            @"}\n";
+        NSError *err = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"fg_down"];
+        if (fn) pso = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) fprintf(stderr, "macbox_metal: fg downscale pipeline failed: %s\n", err.localizedDescription.UTF8String ?: "?");
+    }
+    if (!pso || !src || !dst) return;
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc waitForFence:fence];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:src atIndex:0];
+    [enc setTexture:dst atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((dst.width + 15) / 16, (dst.height + 15) / 16, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc updateFence:fence];
+    [enc endEncoding];
+}
+
+// Local fix (ported from vsg24/macbox-gdk a9168f2), opt-in: MACBOX_FG_DETAIL=1.
+static int fg_detail_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("MACBOX_FG_DETAIL"); on = v && v[0] == '1'; }
+    return on;
+}
+
+static int fg_detail_format(MTLPixelFormat format)
+{
+    return fg_detail_on() && format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatBGRA8Unorm
+        || format == MTLPixelFormatRGBA16Float;
+}
+
+// Restore narrow contrast features where the rendered frames agree after
+// motion alignment. MetalFX can erase these even with valid input motion.
+static void fg_restore_detail(
+    id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> motion,
+    id<MTLTexture> out, float mv_sx, float mv_sy)
+{
+    if (!fg_detail_format(out.pixelFormat) || !(out.usage & MTLTextureUsageShaderWrite)
+        || cur.width != out.width || cur.height != out.height
+        || prev.width != out.width || prev.height != out.height
+        || out == cur || out == prev || out == motion
+        || !(cur.usage & MTLTextureUsageShaderRead) || !(prev.usage & MTLTextureUsageShaderRead)
+        || !(motion.usage & MTLTextureUsageShaderRead)) return;
+
+    static id<MTLComputePipelineState> pipeline;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        static NSString *const source =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"constexpr sampler linear_color(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+            @"static inline float luminance(float3 rgb) { return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)); }\n"
+            @"static inline bool line(texture2d<float> image, float2 uv, float mid, float2 step) {\n"
+            @"    float a = mid - luminance(image.sample(linear_color, uv - step).rgb);\n"
+            @"    float b = mid - luminance(image.sample(linear_color, uv + step).rgb);\n"
+            @"    return (a > 0.08f && b > 0.08f) || (a < -0.08f && b < -0.08f);\n"
+            @"}\n"
+            @"kernel void fg_detail(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]],\n"
+            @"    texture2d<float, access::read> motion [[texture(2)]],\n"
+            @"    texture2d<float, access::write> out [[texture(3)]],\n"
+            @"    constant float2 &mv_scale [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+            @"    uint2 size = uint2(out.get_width(), out.get_height());\n"
+            @"    if (any(p >= size)) return;\n"
+            @"    uint2 motion_size = uint2(motion.get_width(), motion.get_height());\n"
+            @"    float2 uv = (float2(p) + 0.5f) / float2(size);\n"
+            @"    uint2 sp = min(uint2(uv * float2(motion_size)), motion_size - 1);\n"
+            @"    float2 shift = 0.5f * motion.read(sp).xy * mv_scale / float2(motion_size);\n"
+            @"    float2 cur_uv = uv - shift, prev_uv = uv + shift;\n"
+            @"    float2 radius = 2.0f / float2(size);\n"
+            @"    if (any(cur_uv < radius) || any(cur_uv > 1.0f - radius)\n"
+            @"        || any(prev_uv < radius) || any(prev_uv > 1.0f - radius)) return;\n"
+            @"    float4 a = cur.sample(linear_color, cur_uv);\n"
+            @"    float luma_a = luminance(a.rgb);\n"
+            @"    float2 dx = float2(radius.x, 0.0f), dy = float2(0.0f, radius.y);\n"
+            @"    bool line_x = line(cur, cur_uv, luma_a, dx);\n"
+            @"    bool line_y = line(cur, cur_uv, luma_a, dy);\n"
+            @"    if (!line_x && !line_y) return;\n"
+            @"    float4 b = prev.sample(linear_color, prev_uv);\n"
+            @"    if (any(abs(a.rgb - b.rgb) > 0.08f)) return;\n"
+            @"    float luma_b = luminance(b.rgb);\n"
+            @"    if ((line_x && line(prev, prev_uv, luma_b, dx)) || (line_y && line(prev, prev_uv, luma_b, dy)))\n"
+            @"        out.write((a + b) * 0.5f, p);\n"
+            @"}\n";
+        NSError *err = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&err];
+        id<MTLFunction> fn = [library newFunctionWithName:@"fg_detail"];
+        if (fn) pipeline = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!pipeline) fprintf(stderr, "macbox_metal: fg detail pipeline failed: %s\n",
+                err.localizedDescription.UTF8String ?: "?");
+    }
+    if (!pipeline) return;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (error_info_level() > 0) enc.label = @"fg-detail";
+    [enc waitForFence:fence];
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:cur atIndex:0];
+    [enc setTexture:prev atIndex:1];
+    [enc setTexture:motion atIndex:2];
+    [enc setTexture:out atIndex:3];
+    float scale[2] = { mv_sx, mv_sy };
+    [enc setBytes:scale length:sizeof(scale) atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((out.width + 15) / 16, (out.height + 7) / 8, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    [enc updateFence:fence];
+    [enc endEncoding];
+}
+
 
 #if MACBOX_HAVE_MFX_FG
 struct mfx_fg_entry {
@@ -4423,12 +4636,25 @@ static NTSTATUS present(void *p)
                         && fg_depth_r32f && fg_motion_snap) {
                         NSUInteger in_w = fg_snap_w, in_h = fg_snap_h;
                         NSUInteger out_w = asrc.width, out_h = asrc.height;
+                        // Local: MACBOX_FG_AUTO_DRAWABLE=1 interpolates at the drawable's
+                        // width instead of the title's output (4K on Series X).
+                        int fg_down = 0;
+                        if (fg_snap_auto && fg_drawable_on()) {
+                            NSUInteger dw = (NSUInteger)layer.drawableSize.width;
+                            if (dw >= 640 && dw * 5 < out_w * 4) {
+                                out_h = ((out_h * dw + out_w / 2) / out_w) & ~(NSUInteger)1;
+                                out_w = dw & ~(NSUInteger)1;
+                                fg_down = 1;
+                            }
+                        }
                         id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
                             asrc.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                             MTLPixelFormatInvalid, asrc.pixelFormat,
                             in_w, in_h, out_w, out_h);
                         MTLTextureUsage col_u = fg ? (MTLTextureUsageShaderRead | fg.colorTextureUsage) : 0;
+                        if (fg && fg_down) col_u |= MTLTextureUsageShaderWrite;
                         MTLTextureUsage out_u = fg ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage) : 0;
+                        if (fg && fg_detail_format(asrc.pixelFormat)) out_u |= MTLTextureUsageShaderWrite;
                         int prev_matches = fg
                             && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
                             && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage
@@ -4477,7 +4703,7 @@ static NTSTATUS present(void *p)
                             if (cur_kind) {
                                 fin_c = mfx_ensure_private_tex(
                                     &fg_fin_ring[slot], &fg_fin_w[slot], &fg_fin_h[slot], &fg_fin_fmt[slot], &fg_fin_usage[slot],
-                                    out_w, out_h, asrc.pixelFormat, MTLTextureUsageShaderRead, fg_retain);
+                                    out_w, out_h, asrc.pixelFormat, MTLTextureUsageShaderRead | (fg_down ? MTLTextureUsageShaderWrite : 0), fg_retain);
                                 comp_c = mfx_ensure_private_tex(
                                     &fg_comp_ring[slot], &fg_comp_w[slot], &fg_comp_h[slot], &fg_comp_fmt[slot], &fg_comp_usage[slot],
                                     out_w, out_h, asrc.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
@@ -4523,11 +4749,13 @@ static NTSTATUS present(void *p)
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
                                 rfence_armed = 0;
                                 render_barrier_pending = 0;
+                                if (!fg_down) {
                                 [fg_blit copyFromTexture:cur_kind ? fg_preui_tex[cur_kind - 1] : asrc sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
                                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                                if (fin_c) {
+                                }
+                                if (fin_c && !fg_down) {
                                     [fg_blit copyFromTexture:asrc sourceSlice:0 sourceLevel:0
                                                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                    toTexture:fin_c destinationSlice:0 destinationLevel:0
@@ -4549,6 +4777,10 @@ static NTSTATUS present(void *p)
                                 }
                                 [fg_blit updateFence:fence];
                                 [fg_blit endEncoding];
+                                if (fg_down) {
+                                    fg_downscale(cb_interp, cur_kind ? fg_preui_tex[cur_kind - 1] : asrc, cur_c);
+                                    if (fin_c) fg_downscale(cb_interp, asrc, fin_c);
+                                }
                                 if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
                                 // The UI mask, and motion with zero motion under it.
                                 id<MTLTexture> ui_mv = fg_motion_snap;
@@ -4576,6 +4808,9 @@ static NTSTATUS present(void *p)
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
+                                if (!fg.shouldResetHistory) {
+                                    fg_restore_detail(cb_interp, cur_c, fg_prev_color, fg_motion_snap, out_c, mv_sx, mv_sy);
+                                }
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -4748,6 +4983,17 @@ static NTSTATUS present(void *p)
                 if (@available(macOS 26.0, *)) {
                     NSUInteger in_w = snap_w, in_h = snap_h;
                     NSUInteger out_w = src.width, out_h = src.height;
+                    // Local: MACBOX_FG_AUTO_DRAWABLE=1 interpolates at the drawable's
+                    // width instead of the title's output (4K on Series X).
+                    int fg_down = 0;
+                    if (fg_snap_auto && fg_drawable_on()) {
+                        NSUInteger dw = (NSUInteger)layer.drawableSize.width;
+                        if (dw >= 640 && dw * 5 < out_w * 4) {
+                            out_h = ((out_h * dw + out_w / 2) / out_w) & ~(NSUInteger)1;
+                            out_w = dw & ~(NSUInteger)1;
+                            fg_down = 1;
+                        }
+                    }
                     id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
                         src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
                         MTLPixelFormatInvalid, src.pixelFormat,
@@ -4756,7 +5002,9 @@ static NTSTATUS present(void *p)
                         && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
                         && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
                         MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
+                        if (fg_down) col_u |= MTLTextureUsageShaderWrite;
                         MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
+                        if (fg_detail_format(src.pixelFormat)) out_u |= MTLTextureUsageShaderWrite;
                         // `MACBOX_FG_AUTO_UI` (`fg_ui_mode`): interpolate the pre-UI images.
                         int ui_mode = fg_snap_auto ? fg_ui_mode() : 1;
                         int fg_alt = -1;
@@ -4828,12 +5076,24 @@ static NTSTATUS present(void *p)
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
                                 rfence_armed = 0;
                                 render_barrier_pending = 0;
+                                if (!fg_down)
                                 [fg_blit copyFromTexture:cur_src sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
                                        destinationOrigin:MTLOriginMake(0, 0, 0)];
                                 [fg_blit updateFence:fence];
                                 [fg_blit endEncoding];
+                                // The real frame at the interpolation size, for the UI mask.
+                                id<MTLTexture> fin_ui = src;
+                                if (fg_down) {
+                                    fg_downscale(cb_interp, cur_src, cur_c);
+                                    if (cur_kind) {
+                                        id<MTLTexture> fd = mfx_ensure_private_tex(
+                                            &fg_fin_ring[0], &fg_fin_w[0], &fg_fin_h[0], &fg_fin_fmt[0], &fg_fin_usage[0],
+                                            out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, fg_retain);
+                                        if (fd) { fg_downscale(cb_interp, src, fd); fin_ui = fd; }
+                                    }
+                                }
                                 id<MTLTexture> zm_c = nil;
                                 if (ui_mode == 2 && !cur_kind) {
                                     zm_c = mfx_ensure_private_tex(
@@ -4845,7 +5105,7 @@ static NTSTATUS present(void *p)
                                 // The UI mask, and motion with zero motion under it.
                                 id<MTLTexture> ui_mv = fg_motion_snap;
                                 if (cur_kind)
-                                    fg_ui_prepare(cb_interp, src, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind,
+                                    fg_ui_prepare(cb_interp, fin_ui, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind,
                                                   fg_motion_snap, fg.motionTextureUsage, fg_retain, &ui_mv);
 
                                 fg.colorTexture = cur_c;
@@ -4870,6 +5130,9 @@ static NTSTATUS present(void *p)
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
+                                if (!fg.shouldResetHistory) {
+                                    fg_restore_detail(cb_interp, cur_c, fg_prev_color, fg_motion_snap, out_c, mv_sx, mv_sy);
+                                }
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -4883,7 +5146,7 @@ static NTSTATUS present(void *p)
                                     id<MTLTexture> comp_c = mfx_ensure_private_tex(
                                         &fg_comp_ring[0], &fg_comp_w[0], &fg_comp_h[0], &fg_comp_fmt[0], &fg_comp_usage[0],
                                         out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
-                                    if (comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c))
+                                    if (comp_c && fg_ui_composite(cb_interp, out_c, fin_ui, comp_c))
                                         shown_c = comp_c;
                                 }
 
@@ -5018,7 +5281,17 @@ static NTSTATUS present(void *p)
             // by `queue_order_event`. It reads `fg_prev_color`, which the seed
             // blit below overwrites, so that blit waits for its `fence` update.
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
-            pres_fence_armed = fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv);
+            // Local (MACBOX_FG_AUTO_DRAWABLE): compare at the interpolation size.
+            id<MTLTexture> cal_cur = fg_cal_cur;
+            if (fg_cal_prev && (cal_cur.width != fg_cal_prev.width || cal_cur.height != fg_cal_prev.height)) {
+                id<MTLTexture> t = mfx_ensure_private_tex(
+                    &fg_fin_ring[1], &fg_fin_w[1], &fg_fin_h[1], &fg_fin_fmt[1], &fg_fin_usage[1],
+                    fg_cal_prev.width, fg_cal_prev.height, cal_cur.pixelFormat,
+                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, nil);
+                if (t) { fg_downscale(commands, cal_cur, t); cal_cur = t; fg_cal_wait = 1; }
+            }
+            pres_fence_armed = fg_cal_encode(commands, cal_cur, fg_cal_prev, fg_cal_mv);
+            fg_cal_wait = 0;
             rfence_armed = 0;
             render_barrier_pending = 0;
         }
@@ -5028,13 +5301,21 @@ static NTSTATUS present(void *p)
             if (error_info_level() > 0) sblit.label = @"present-seed-blit";
             if (pres_fence_armed) [sblit waitForFence:fence];
             id<MTLTexture> seed_src = fg_seed_src ? fg_seed_src : present_src;
+            if (seed_src.width != fg_seed_dst.width || seed_src.height != fg_seed_dst.height) {
+                [sblit updateFence:fence];
+                [sblit endEncoding];
+                fg_downscale(commands, seed_src, fg_seed_dst);
+                sblit = nil;
+            } else
             [sblit copyFromTexture:seed_src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
                         sourceSize:MTLSizeMake(seed_src.width, seed_src.height, 1)
                          toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (sblit) {
             [sblit updateFence:fence];
             [sblit endEncoding];
+            }
             pres_fence_armed = 1;
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];

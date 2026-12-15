@@ -308,7 +308,7 @@ pub fn run(
         return Ok(0);
     }
     gdk_loader::report_crashes();
-    gdk_loader::on_fatal_exit(gdk_gpu::shutdown);
+    gdk_loader::on_fatal_exit(fatal_shutdown_and_exit);
     install_console_ctrl_shutdown();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
@@ -349,6 +349,28 @@ pub fn run(
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)
+}
+
+fn fatal_shutdown_and_exit() {
+    gdk_gpu::shutdown();
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+        }
+        // Terminate immediately after clean GPU teardown: returning to a
+        // title's unhandled-exception filter (e.g. WER/dbghelp) or Wine's
+        // debugger lets other threads submit post-teardown frames after
+        // residency teardown until SIGKILL, which can wedge AGXDeviceUserClient
+        // in kernel `?E` (ghost wired GPU RAM until reboot).
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process
+        // and `gdk_gpu::shutdown()` has already drained and ended Metal residency.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 1);
+        }
+    }
 }
 
 #[cfg(windows)]

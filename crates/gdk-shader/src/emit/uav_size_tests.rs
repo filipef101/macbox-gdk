@@ -135,6 +135,7 @@ fn lowered_with(writes: bool, numbers: bool, level0: bool) -> lower::Lowered {
     lower::lower(&lower::Parts {
         mac: Mac {
             uav_level0: level0,
+            min_gather: false,
             ..Mac::default()
         },
         ..lower::Parts::for_test(&native, &p, &st, &io, &res)

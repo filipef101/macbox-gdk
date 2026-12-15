@@ -58,6 +58,16 @@ pub struct PresetConfig {
     pub fields: Vec<FieldPatch>,
 }
 
+/// A plain code patch: `stock` at `rva` becomes `replacement` (same length).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CodePatch {
+    #[serde(default)]
+    pub name: String,
+    pub rva: u32,
+    pub stock: Vec<u8>,
+    pub replacement: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TitleHooksFile {
     pub blake3: String,
@@ -93,6 +103,9 @@ pub struct TitleHooksFile {
     pub settings_needs_update: Option<HookSite>,
     #[serde(default)]
     pub stream_band: Option<HookSite>,
+    /// Local addition: plain code patches, each checked byte for byte first.
+    #[serde(default)]
+    pub code_patches: Vec<CodePatch>,
     #[serde(default)]
     pub presets: BTreeMap<String, PresetConfig>,
 }

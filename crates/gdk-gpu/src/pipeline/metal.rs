@@ -43,6 +43,8 @@ pub(crate) struct Raster {
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
     pub(crate) conservative: bool,
+    /// Conservative rasterization asked by scene geometry (see `list::metal::scene_offsets`).
+    pub(crate) scene: bool,
 }
 
 /// Static compute-shader hazard summary computed once at pipeline creation.
@@ -697,6 +699,15 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
         conservative: r.ConservativeRaster.0 != 0,
+        // Scene geometry (several colour targets and depth): the thin wires and rails the title draws with
+        // conservative rasterization, which the recorder repeats at its own sub-pixel offsets.
+        // Replaying a draw is safe only where it just adds coverage: opaque (no blending), no stencil writes.
+        scene: r.ConservativeRaster.0 != 0
+            && g.targets.NumRenderTargets >= 3
+            && g.depth_format.0 != 0
+            && !stencil_on
+            && (0..(g.targets.NumRenderTargets as usize).min(8))
+                .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool()),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -955,7 +966,8 @@ impl MetalPipeline {
             handle: pipeline.handle,
             threads: pipeline.threads,
             depth,
-            raster,
+            // UAV writes (atomics, counters) would run once per replay.
+            raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),

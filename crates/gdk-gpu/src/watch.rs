@@ -4114,6 +4114,8 @@ pub(crate) fn frame_done() {
 pub struct Writing {
     first: usize,
     last: usize,
+    at: usize,
+    end: usize,
 }
 
 impl Drop for Writing {
@@ -4126,6 +4128,7 @@ impl Drop for Writing {
         // and just release `BUSY`.
         if !range_may_be_watched(self.first, self.last, false) {
             busy_remove(self.first, self.last);
+            crate::metal::texture::memory_written([(self.at, self.end)]);
             return;
         }
         // Mark affected trackers dirty while `(self.first, self.last)` is STILL
@@ -4155,6 +4158,7 @@ impl Drop for Writing {
             open_ranges_in_stripes(&[(self.first, self.last)], &stripes, false, false);
         }
         busy_remove(self.first, self.last);
+        crate::metal::texture::memory_written([(self.at, self.end)]);
     }
 }
 
@@ -4166,15 +4170,17 @@ impl Drop for Writing {
 /// memory and DirectStorage's writes to addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let end = at.saturating_add(len);
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let writing = Writing { first, last, at, end };
     if first >= last {
-        return Writing { first, last };
+        return writing;
     }
     // Publish `(first, last)` in `BUSY` (`SeqCst` via `BUSY_COUNT`) BEFORE
     // checking `WATCHED_BUCKETS` / `STRIPE_IN_FLIGHT` or reading `prot.protected`.
     busy_push(first, last);
     if !range_may_be_watched(first, last, true) {
-        return Writing { first, last };
+        return writing;
     }
     #[cfg(not(feature = "diagnostics"))]
     let stripes = {
@@ -4201,7 +4207,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     if !stripes.is_empty() {
         open_ranges_in_stripes(&[(first, last)], &stripes, true, false);
     }
-    Writing { first, last }
+    writing
 }
 
 /// mac (`MACBOX_LANDER=verify`'s detail lines, `crate::host::lander`): what
@@ -4239,6 +4245,9 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
             _ => runs.push((p, p + 1)),
         }
     }
+    crate::metal::texture::memory_written(
+        runs.iter().map(|&(first, last)| (first * PAGE, last.saturating_mul(PAGE))),
+    );
     runs.retain(|&(first, last)| range_may_be_watched(first, last, false));
     if runs.is_empty() {
         return;

@@ -422,7 +422,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
     };
     if let Some(w) = &cached.owner {
         let t = w.upgrade()?;
-        if t.is_evicted() {
+        if t.is_evicted() || t.has_new_finer_mip() {
             return None;
         }
         t.touch(frame);
@@ -814,6 +814,18 @@ impl MetalHeap {
         let e = unsafe { self.entries.add(idx).read_volatile() };
         let stride = self.strides.as_ref().map_or(0, |s| unsafe { s.at.cast::<u32>().add(idx).read_volatile() });
         (e.gpu, e.view, e.metadata, stride)
+    }
+
+    /// Texture pinned by the slot, plus whether its descriptor update is pending.
+    /// Used only by the frame capture trace, without resolving a new view.
+    pub(crate) fn inspect_texture_binding(&self, index: u32) -> (Option<Arc<crate::metal::texture::MetalTexture>>, bool) {
+        let idx = index as usize;
+        if idx >= self.count as usize {
+            return (None, false);
+        }
+        let stripe = self.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.late_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63)) != 0;
+        (stripe.get(&index).cloned(), pending)
     }
 
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
@@ -3590,12 +3602,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
             // kind reads 0 and takes the writes.
-            Err(why) => {
-                if why == 3 && at + offset != 0 {
-                    meta.missed_va = at + offset;
-                }
-                return Entry { view: stand, ..entry };
-            }
+            // The lookup above already recorded a missing start. Keep a
+            // missing tail even when the prefix holds less than one texel.
+            Err(_) => return Entry { view: stand, ..entry },
         }
     }
     // A raw or structured view: the console keeps a format in every buffer
@@ -3767,6 +3776,13 @@ pub(crate) fn shadow_gpu_sync_enabled() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_shadow_gpu_sync_env(std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC").ok().as_deref()))
+}
+
+/// Local fix: refresh every live shadow from title memory once per submitted
+/// batch (`MACBOX_METAL_SHADOW_CPU_REFRESH=1`; needs the GPU shadow sync on).
+pub(crate) fn shadow_cpu_refresh_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_shadow_gpu_sync_env(std::env::var("MACBOX_METAL_SHADOW_CPU_REFRESH").ok().as_deref()))
 }
 
 fn live_shadow_add(tv: Arc<TypedView>) {
@@ -4343,7 +4359,11 @@ fn typed_view(
     if avail < size {
         // Re-mirror this slot if tail pages arrive later, while reading the valid prefix now.
         if address != 0 {
-            meta.missed_va = address.saturating_add(avail);
+            // A failed span returns just the first wrap, even when the
+            // next wrap is present. If the gap closed since translation,
+            // keep a retry address for the wrap-epoch check in the caller.
+            let tail = address.saturating_add(avail);
+            meta.missed_va = crate::metal::memory::first_gap(tail, size - avail).unwrap_or(tail);
         }
         if avail < bytes {
             return Err(3);
@@ -4592,10 +4612,40 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: RwLock<Option<HashMap<[u32; 13], (Handle, u64)>>> = RwLock::new(None);
 
+/// Experiment switches for thin, alpha-cut geometry (wires, leaves) that shrinks away in
+/// the smaller mips: `MACBOX_SAMPLER_ANISO=<2..=16>` makes every linear, non-comparison
+/// sampler anisotropic, and `MACBOX_SAMPLER_LOD_BIAS=<delta>` adds `delta` to its LOD bias
+/// (negative is sharper). Both are off by default.
+fn sampler_overrides(mut w: [u32; 13]) -> [u32; 13] {
+    static CFG: std::sync::OnceLock<(u32, f32)> = std::sync::OnceLock::new();
+    let (aniso, bias) = *CFG.get_or_init(|| {
+        let aniso = std::env::var("MACBOX_SAMPLER_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.clamp(0, 16));
+        let bias = std::env::var("MACBOX_SAMPLER_LOD_BIAS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
+        if aniso > 1 || bias != 0.0 {
+            tracing::info!(aniso, bias, "MACBOX_SAMPLER_ANISO / MACBOX_SAMPLER_LOD_BIAS: overriding every non-comparison sampler");
+        }
+        (aniso, bias)
+    });
+    let comparison = w[0] & 0x180 == 0x80;
+    let linear_min_mag = w[0] & 0x14 == 0x14;
+    if comparison || (aniso <= 1 && bias == 0.0) {
+        return w;
+    }
+    if aniso > 1 && (w[0] & 0x40 != 0 || linear_min_mag) {
+        w[0] |= 0x40;
+        w[5] = w[5].max(aniso).min(16);
+    }
+    if bias != 0.0 {
+        w[4] = (f32::from_bits(w[4]) + bias).clamp(-16.0, 15.99).to_bits();
+    }
+    w
+}
+
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
 fn sampler_entry(words: [u32; 13]) -> Entry {
+    let words = sampler_overrides(words);
     if let Some(&(_, id)) = SAMPLERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&words)) {
         return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
     }
@@ -4826,6 +4876,62 @@ mod tests {
         shard.trim(true);
         assert!(shard.entries.is_empty());
         assert_eq!(shard.prune_above, PLACED_TEX_CACHE_CAP);
+    }
+
+    #[test]
+    fn cached_texture_view_expires_when_its_missing_finer_mip_arrives() {
+        let name = "cached_texture_view_expires_when_its_missing_finer_mip_arrives";
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        let template = crate::resource::test_texture_mips(512, 512, 28, 1, 2);
+        let (_, desc) = crate::resource::texture_memory(template).expect("texture description");
+        crate::object::release(template);
+        let layout = crate::resource::texture_layout(&desc).expect("layout");
+        let fine = layout.planes[0].layout.offset(0, 0, 0, 0).expect("fine mip") as usize;
+        assert_eq!(layout.planes[0].layout.offset(1, 0, 0, 0).unwrap(), 0);
+        let bytes = (layout.planes[0].layout.size as usize).next_multiple_of(1 << 16);
+        assert!(fine > 0 && fine.is_multiple_of(1 << 16));
+        assert!(bytes > fine);
+        // SAFETY: fresh page-aligned address space for the synthetic texture.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        let address = memory as usize;
+        crate::metal::memory::wrap(address, fine);
+        assert!(!crate::metal::memory::range_unwrapped(address, address + fine));
+        assert!(crate::metal::memory::range_unwrapped(address + fine, address + bytes));
+        let texture = crate::metal::texture::test_texture_at(address, &desc);
+        assert_eq!(texture.base_mip, 1);
+        let cached = CachedMetalView {
+            generation: 1,
+            sampler: false,
+            entry: Entry { view: texture.resource_id, ..Entry::default() },
+            words: [0; 4],
+            stride_val: 0,
+            null_view: 0,
+            tex_root: 0,
+            wrap_id: 0,
+            owner: Some(Arc::downgrade(&texture)),
+            texture: Some(Arc::downgrade(&texture)),
+            depth: None,
+            typed_view: None,
+            buf_uav: None,
+            fmip: None,
+        };
+        let initially_cached = resolve_cached_entry(&cached, false, 1).is_some();
+        crate::metal::memory::wrap(address + fine, bytes - fine);
+        let expired = resolve_cached_entry(&cached, false, 2).is_none();
+        let promoted = crate::metal::texture::test_texture_at(address, &desc);
+        crate::metal::memory::unwrap(address + fine, bytes - fine);
+        crate::metal::memory::unwrap(address, fine);
+        crate::metal::texture::forget_at(address as u64);
+        // SAFETY: no wrap or tracker still refers to this allocation.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+
+        assert!(initially_cached);
+        assert!(expired, "the descriptor cache must retry texture resolution after a finer mip arrives");
+        assert_eq!(promoted.base_mip, 0);
     }
 
     #[test]
@@ -5822,6 +5928,60 @@ mod tests {
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    fn check_typed_tail(pages: usize, format: u32, first: u32, count: u32, prefix: u64, full: u64) {
+        const PAGE: usize = 1 << 16;
+        let Some(heap) = MetalHeap::new(false, 1) else {
+            println!("SKIPPED check_typed_tail: no Metal bridge");
+            return;
+        };
+        let size = (pages + 1) * PAGE;
+        // SAFETY: fresh read/write allocation for our synthetic buffer.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        for i in 0..pages {
+            crate::metal::memory::wrap(at + i * PAGE, PAGE);
+        }
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (1, size as u32);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[4], desc[6]) = (format, 1, 0x1688, first, count);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let mut record = [0u32; 4];
+        let handle = record.as_mut_ptr() as u64;
+        super::super::record(handle, View::Placed(false, resource, desc));
+        heap.mirror(0, handle);
+        // SAFETY: slot zero is in our heap, with no concurrent writer.
+        let before = unsafe { heap.entries.read() };
+        crate::metal::memory::wrap(at + pages * PAGE, PAGE);
+        let woken = heap.keys[0].load(Ordering::Acquire) == FORGOTTEN_KEY;
+        heap.sync_forgotten(handle, 16);
+        // SAFETY: as above, after synchronous re-mirroring of the same record.
+        let after = unsafe { heap.entries.read() };
+        drop(heap);
+        for i in (0..=pages).rev() {
+            crate::metal::memory::unwrap(at + i * PAGE, 0);
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(before.metadata, prefix);
+        assert!(woken, "the missing page arrived without changing the descriptor");
+        assert_eq!(after.metadata, full);
+        assert_ne!(after.view, 0);
+        assert_ne!(after.view, stand_in(format).unwrap());
+    }
+
+    #[test]
+    fn rgb32_with_a_split_first_texel_wakes_on_the_tail_page() {
+        // 5461 * 12 = 65532: only four bytes of the first texel fit.
+        check_typed_tail(1, 6, 5461, 1, 4, 12);
+    }
+
+    #[test]
+    fn a_typed_view_over_two_wraps_wakes_on_the_missing_third_page() {
+        // Three pages of RGBA32F. A failed span returns only the first.
+        check_typed_tail(2, 2, 0, 12288, 1 << 16, 3 << 16);
     }
 
     /// A typed view over a range that only its first page is wrapped for

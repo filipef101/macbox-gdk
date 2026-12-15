@@ -3479,12 +3479,30 @@ fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
     out
 }
 
+/// The corner offsets scene geometry (power lines, rails: sub-pixel thin) that asks for conservative
+/// rasterization is repeated at, on by default since without them it draws as dots at 720p.
+/// `MACBOX_CONS_OFFSET=<pixels>` (default 0.45) sets how far, `MACBOX_CONSERVATIVE_DRAWS=0` turns it off.
+fn scene_offsets() -> &'static [(f32, f32)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        if std::env::var("MACBOX_CONSERVATIVE_DRAWS").is_ok_and(|v| v.trim() == "0") {
+            return Vec::new();
+        }
+        let o = std::env::var("MACBOX_CONS_OFFSET")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (0.0..=2.0).contains(v))
+            .unwrap_or(0.45);
+        vec![(o, o), (-o, o), (o, -o), (-o, -o)]
+    })
+}
+
 impl Recording {
     /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]
     /// when pipeline `p` asked for conservative rasterization, then
     /// restores the viewports.
     fn conservative_repeat(&mut self, p: &crate::pipeline::metal::MetalPipeline, emit: impl Fn(&mut crate::metal::Stream)) {
-        let offsets = conservative_offsets();
+        let offsets = if p.raster.scene { scene_offsets() } else { conservative_offsets() };
         if !p.raster.conservative || offsets.is_empty() || self.viewports.is_empty() {
             return;
         }
@@ -3502,6 +3520,8 @@ impl Recording {
     }
 
     fn snap_after_call(&mut self, p: &crate::pipeline::metal::MetalPipeline, kind_tag: &'static str, work: u64) {
+        use gdk_shader::ResourceType;
+
         if !crate::snap::capturing() {
             return;
         }
@@ -3662,37 +3682,40 @@ impl Recording {
         let roots_i = usize::from(p.compute);
         if crate::snap::trace_used_on()
             && crate::snap::claim_used_pipe_log(pipe_hash)
-            && let Some((start, end, step, _)) = self.heap_spans[0]
+            && let Some((start, end, step, twin)) = self.heap_spans[0]
             && step > 0
         {
             for (shader, _) in &p.stages {
                 if let Some(tr) = shader.translated() {
-                    for u in tr.used.iter().filter(|u| u.root == RootType::Table) {
+                    for u in tr.used.iter().filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)) {
+                        let kind = if u.kind == ResourceType::Srv { "SRV" } else { "UAV" };
                         if let Some(&Root::Table(h)) = self.roots[roots_i].get(usize::from(u.slot)) {
                             let at = h + u64::from(u.table_offset_dwords) * 4;
                             if at >= start && at < end {
                                 let idx = ((at - start) / step) as u32;
-                                if let Some(v) = crate::descriptor::view(at) {
-                                    let placed = crate::descriptor::host::placed_texture(&v);
-                                    let (kind_s, res) = match placed.as_ref().unwrap_or(&*v) {
-                                        crate::descriptor::View::Shader(res, _) => ("SRV", *res),
-                                        crate::descriptor::View::Unordered(res, _, _) => ("UAV", *res),
-                                        _ => continue,
-                                    };
-                                    if let Some(t) = crate::metal::texture::texture(res as This) {
-                                        crate::snap::trace_pass(format!(
-                                            "used_tex pipe={pipe_hash:016x}({pipe_label}) st={} k={kind_s} root={} off_dw={} slot={idx} h={:#x} {}x{}x{} f={} mtl_f={}",
-                                            shader.stage,
-                                            u.slot,
-                                            u.table_offset_dwords,
-                                            t.handle,
-                                            t.width,
-                                            t.height,
-                                            t.depth_or_layers,
-                                            t.console_format,
-                                            t.format
-                                        ));
-                                    }
+                                let (texture, pending) = twin.inspect_texture_binding(idx);
+                                let (_, view, metadata, _) = twin.inspect_slot_entry(idx);
+                                if let Some(t) = texture {
+                                    crate::snap::trace_pass(format!(
+                                        "used_tex pipe={pipe_hash:016x}({pipe_label}) st={} k={kind} root={} off_dw={} slot={idx} view={view:#x} metadata={metadata:#x} pending={pending} memory={:#x} h={:#x} {}x{}x{} f={} mtl_f={} mips={} base_mip={}",
+                                        shader.stage,
+                                        u.slot,
+                                        u.table_offset_dwords,
+                                        t.memory,
+                                        t.handle,
+                                        t.width,
+                                        t.height,
+                                        t.depth_or_layers,
+                                        t.console_format,
+                                        t.format,
+                                        t.mips,
+                                        t.base_mip
+                                    ));
+                                } else {
+                                    crate::snap::trace_pass(format!(
+                                        "used_slot pipe={pipe_hash:016x}({pipe_label}) st={} k={kind} root={} off_dw={} slot={idx} view={view:#x} metadata={metadata:#x} pending={pending}",
+                                        shader.stage, u.slot, u.table_offset_dwords,
+                                    ));
                                 }
                             }
                         }

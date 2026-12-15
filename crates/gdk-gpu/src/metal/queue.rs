@@ -578,6 +578,14 @@ fn pump(s: &mut State) -> u32 {
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
+        // Local fix: shadows of typed views read per-frame data the CPU writes
+        // (a ring of light constants, say); with write tracking off nothing
+        // marks them dirty, so the copy stays frozen and those lights flash.
+        // `MACBOX_METAL_SHADOW_CPU_REFRESH=1` (with `MACBOX_METAL_SHADOW_GPU_SYNC=1`)
+        // copies every live shadow again once per submitted batch.
+        if crate::descriptor::metal::shadow_cpu_refresh_enabled() {
+            crate::descriptor::metal::mark_shadows_dirty_all_except(&[]);
+        }
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
